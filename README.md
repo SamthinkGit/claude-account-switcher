@@ -13,7 +13,13 @@ Claude Desktop es una app Electron. Si se lanza con `--user-data-dir=<carpeta>`,
 | **Estándar** (una sola) | `claude.exe` normal | La carpeta de siempre (`%APPDATA%\Claude`), con la sesión que ya tengas |
 | **Aislada** | `claude.exe --user-data-dir=…` | `%APPDATA%\ClaudeSwitcher\profiles\<id>\desktop` |
 
-Al cambiar de cuenta, el launcher cierra la instancia abierta (primero de forma ordenada y, si no responde, forzando) y abre la elegida. Si desactivas **Una cuenta a la vez**, puedes tener las dos abiertas a la vez.
+Al cambiar de cuenta, el launcher cierra la instancia abierta (primero de forma ordenada y, si no responde, forzando), abre la elegida y comprueba que su ventana aparece; si no, avisa. Si desactivas **Una cuenta a la vez**, puedes tener varias abiertas a la vez.
+
+### Detección de lo que está abierto
+
+El launcher vigila los procesos de Claude aunque no los haya abierto él (menú Inicio, barra de tareas, inicio automático, reinicio tras una actualización) y tanto si vienen del instalador clásico como de Microsoft Store. La **cuenta activa** (la resaltada, que recibe los enlaces `claude://`) es la de la última ventana de Claude que has usado, no solo la última abierta desde el launcher.
+
+Cada instancia se identifica por su **carpeta de datos**, no por el correo con el que has iniciado sesión: si dentro de una cuenta entras con el usuario de la otra, el launcher no puede saberlo.
 
 ### Claude Code (opcional, por cuenta)
 
@@ -33,13 +39,20 @@ Al iniciar sesión desde el navegador, Claude vuelve a la app con un enlace `cla
    - **clic izquierdo** en el icono de la bandeja para mostrar u ocultar el launcher;
    - **clic derecho** en el icono de la bandeja para ver el menú con todas las cuentas.
 
+Al pasar el ratón por una cuenta abierta aparece **✕**, que cierra solo esa cuenta. Con varias abiertas, el menú de la bandeja también permite cerrarlas por separado.
+
 El botón `···` de cada tarjeta sirve para renombrarla, cambiar sus datos (Estándar/Aislados), aislar Claude Code o eliminarla. Al eliminar una cuenta, su carpeta **no** se borra.
 
 ### Ajustes
 
-- **Una cuenta a la vez**: cierra la otra instancia al cambiar de cuenta.
+- **Una cuenta a la vez**: cierra la otra instancia al cambiar de cuenta. Desactívalo para tener varias abiertas.
 - **Ocultar al abrir**: el launcher vuelve a la bandeja después de abrir una cuenta.
-- **Iniciar con Windows**: arranca oculto en la bandeja (`HKCU\…\Run`).
+- **Iniciar con Windows**: el launcher arranca con el PC (`HKCU\…\Run`). Al activarlo puedes elegir qué pasa **al arrancar el PC**:
+  - *Nada*: espera oculto en la bandeja.
+  - *Preguntar*: muestra el launcher para que elijas.
+  - *Abrir cuentas*: abre las que marques, una o varias (aunque esté activado *Una cuenta a la vez*).
+
+  Si Claude también se inicia solo con Windows, desactívalo en sus propios ajustes: siempre abre la cuenta estándar.
 - **Enrutar inicio de sesión**: ver la sección anterior.
 
 ### Línea de comandos
@@ -47,6 +60,7 @@ El botón `···` de cada tarjeta sirve para renombrarla, cambiar sus datos (Es
 ```
 claude-switcher.exe                     abre el launcher (o trae al frente el que ya esté abierto)
 claude-switcher.exe --tray              arranca oculto en la bandeja
+claude-switcher.exe --startup           como al iniciar Windows: abre las cuentas elegidas en Ajustes
 claude-switcher.exe --launch 2          abre una cuenta por número, id o nombre
 claude-switcher.exe --open-url <url>    reenvía un enlace claude:// a la cuenta activa
 ```
@@ -72,7 +86,7 @@ sudo apt install mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-En Linux, `cargo run` abre solo una **vista previa** de la interfaz con datos ficticios, pensada para trabajar el diseño. No controla Claude. `CS_PREVIEW_VIEW=edit|settings` y `CS_PREVIEW_RUNNING=cuenta-1` cambian lo que muestra.
+En Linux, `cargo run` abre solo una **vista previa** de la interfaz con datos ficticios, pensada para trabajar el diseño. No controla Claude. `CS_PREVIEW_VIEW=edit|settings`, `CS_PREVIEW_RUNNING=cuenta-1` y `CS_PREVIEW_AUTOSTART=1` cambian lo que muestra.
 
 El CI (`.github/workflows/build.yml`) ejecuta los tests, clippy y la compilación en `windows-latest`. Sube el `.exe` como artefacto y lo publica como release cuando se hace push de una etiqueta `v*`.
 

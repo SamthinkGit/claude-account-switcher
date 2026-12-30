@@ -1,6 +1,6 @@
 //! Estado de la aplicación, comandos y lógica (independiente del dibujado).
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::claude::{self, Install, ProcessScanner};
+use crate::claude::{self, Install, ProcessScanner, Running};
 use crate::config::Config;
 use crate::registry;
 use crate::tray::Tray;
@@ -40,12 +40,19 @@ pub enum Cmd {
     Toggle { anchor: Option<(f64, f64)> },
     Launch(String),
     CloseClaude,
+    CloseAccount(String),
     Quit,
     Reload,
     Detected(Option<Install>),
-    Running(HashMap<String, u32>),
+    Running(Running),
+    /// El usuario está usando la ventana de Claude de esta cuenta.
+    Foreground(String),
     Toast(String, bool),
-    LaunchFinished(String),
+    LaunchFinished {
+        id: String,
+        running: Running,
+        result: Result<String, String>,
+    },
     ProtocolBackup(String),
 }
 
@@ -66,17 +73,28 @@ pub struct Toast {
 pub struct Shared {
     pub cfg: Config,
     pub install: Option<Install>,
+    pub running: Running,
+}
+
+struct LaunchRequest {
+    id: String,
+    /// Otras cuentas que no hay que cerrar aunque esté activado «una cuenta
+    /// a la vez» (las que se abren juntas al arrancar el PC).
+    keep: Vec<String>,
 }
 
 pub struct SwitcherApp {
     pub cfg: Config,
     pub install: Option<Install>,
     pub detecting: bool,
-    pub running: HashMap<String, u32>,
+    pub running: Running,
     pub view: View,
     pub toast: Option<Toast>,
     /// Cuenta que se está abriendo ahora mismo (para mostrar actividad).
-    pub busy: Option<(String, Instant)>,
+    pub busy: Option<String>,
+    queue: VecDeque<LaunchRequest>,
+    /// Quedan por abrir las cuentas elegidas para el arranque del PC.
+    startup_pending: bool,
     pub autostart: bool,
     pub confirm_delete: bool,
     pub override_buf: String,
@@ -97,7 +115,7 @@ pub struct SwitcherApp {
 }
 
 impl SwitcherApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, at_startup: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         crate::ui::install_theme(&ctx);
 
@@ -119,6 +137,7 @@ impl SwitcherApp {
         let shared = Arc::new(Mutex::new(Shared {
             cfg: cfg.clone(),
             install: None,
+            running: Running::default(),
         }));
 
         // Otras instancias pueden pedirnos mostrarnos o recargar la config.
@@ -139,6 +158,7 @@ impl SwitcherApp {
             });
         }
 
+        registry::upgrade_autostart(&self_exe);
         spawn_monitor(shared.clone(), tx.clone(), ctx.clone(), self_exe.clone());
 
         let cfg_len = cfg.profiles.len();
@@ -152,10 +172,12 @@ impl SwitcherApp {
             cfg,
             install: None,
             detecting: false,
-            running: HashMap::new(),
+            running: Running::default(),
             view: View::List,
             toast: None,
             busy: None,
+            queue: VecDeque::new(),
+            startup_pending: at_startup,
             autostart: registry::autostart_enabled(),
             confirm_delete: false,
             logo: None,
@@ -199,10 +221,27 @@ impl SwitcherApp {
     }
 
     pub fn launch(&mut self, id: &str) {
-        let Some(profile) = self.cfg.profile(id).cloned() else {
+        self.enqueue(id, Vec::new());
+        if self.busy.is_some() && self.cfg.settings.hide_after_launch {
+            self.hide();
+        }
+    }
+
+    /// Abre las cuentas elegidas para el arranque del PC.
+    fn launch_startup_accounts(&mut self) {
+        let ids = self.cfg.startup_accounts();
+        for id in &ids {
+            self.enqueue(id, ids.clone());
+        }
+    }
+
+    /// Los lanzamientos van de uno en uno; si hay otro en marcha, espera turno
+    /// en vez de perderse.
+    fn enqueue(&mut self, id: &str, keep: Vec<String>) {
+        if self.cfg.profile(id).is_none() {
             return;
-        };
-        let Some(install) = self.install.clone() else {
+        }
+        if self.install.is_none() {
             self.notify(
                 if self.detecting {
                     "Aún buscando Claude Desktop…"
@@ -212,49 +251,93 @@ impl SwitcherApp {
                 true,
             );
             return;
-        };
+        }
+        let pending = self.busy.as_deref() == Some(id) && self.queue.is_empty();
+        if pending || self.queue.back().is_some_and(|r| r.id == id) {
+            return;
+        }
+        self.queue.push_back(LaunchRequest { id: id.to_string(), keep });
+        self.launch_next();
+    }
+
+    fn launch_next(&mut self) {
         if self.busy.is_some() {
             return;
         }
+        let Some(install) = self.install.clone() else {
+            self.queue.clear();
+            return;
+        };
+        let Some((profile, keep)) = std::iter::from_fn(|| self.queue.pop_front())
+            .find_map(|r| self.cfg.profile(&r.id).cloned().map(|p| (p, r.keep)))
+        else {
+            return;
+        };
 
         self.cfg.active = Some(profile.id.clone());
         self.save();
-        self.busy = Some((profile.id.clone(), Instant::now()));
+        self.busy = Some(profile.id.clone());
 
         let cfg = self.cfg.clone();
-        let close_others = self.cfg.settings.close_others_on_switch;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let msg = match claude::switch_to(&install, &cfg, &profile, close_others) {
-                Ok(text) => Cmd::Toast(text, false),
-                Err(e) => Cmd::Toast(format!("Error: {e:#}"), true),
-            };
-            let _ = tx.send(msg);
-            let _ = tx.send(Cmd::LaunchFinished(profile.id.clone()));
+            let keep = cfg.settings.close_others_on_switch.then_some(keep.as_slice());
+            let result = claude::switch_to(&install, &cfg, &profile, keep).map_err(|e| format!("{e:#}"));
+            let procs = ProcessScanner::new().scan(&install, &cfg);
+            let _ = tx.send(Cmd::LaunchFinished {
+                id: profile.id,
+                running: Running::from_processes(&procs),
+                result,
+            });
             ctx.request_repaint();
         });
-
-        if self.cfg.settings.hide_after_launch {
-            self.hide();
-        }
     }
 
     pub fn close_claude(&mut self) {
+        self.close_with("Claude cerrado".into(), claude::close_all);
+    }
+
+    pub fn close_account(&mut self, id: &str) {
+        let Some(name) = self.cfg.profile(id).map(|p| p.name.clone()) else {
+            return;
+        };
+        let id = id.to_string();
+        self.close_with(format!("{name} cerrada"), move |install, cfg| {
+            claude::close_profile(install, cfg, &id)
+        });
+    }
+
+    fn close_with(
+        &mut self,
+        done: String,
+        close: impl FnOnce(&Install, &Config) -> usize + Send + 'static,
+    ) {
         let Some(install) = self.install.clone() else { return };
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let n = claude::close_all(&install, &cfg);
-            let text = if n == 0 {
-                "Claude no estaba abierto".to_string()
+            let text = if close(&install, &cfg) == 0 {
+                "No estaba abierto".to_string()
             } else {
-                "Claude cerrado".to_string()
+                done
             };
             let _ = tx.send(Cmd::Toast(text, false));
             ctx.request_repaint();
         });
+    }
+
+    /// Actualiza qué hay abierto y hace que la cuenta activa sea coherente con
+    /// ello (Claude puede abrirse o cerrarse sin pasar por el launcher).
+    fn set_running(&mut self, running: Running) {
+        self.running = running;
+        // Durante un cambio la cuenta anterior aún puede estar cerrándose.
+        if self.busy.is_none() && self.cfg.reconcile_active(|id| self.running.is_open(id)) {
+            self.save();
+        } else {
+            self.sync();
+        }
     }
 
     pub fn add_profile(&mut self) {
@@ -341,6 +424,7 @@ impl SwitcherApp {
         if let Ok(mut s) = self.shared.lock() {
             s.cfg = self.cfg.clone();
             s.install = self.install.clone();
+            s.running = self.running.clone();
         }
         if let Some(t) = &mut self.tray {
             t.update(&self.cfg, &self.running);
@@ -412,6 +496,7 @@ impl SwitcherApp {
                     self.launch(&id);
                 }
                 Cmd::CloseClaude => self.close_claude(),
+                Cmd::CloseAccount(id) => self.close_account(&id),
                 Cmd::Quit => self.quit(),
                 Cmd::Reload => {
                     let fresh = Config::load();
@@ -425,18 +510,44 @@ impl SwitcherApp {
                     if found.is_none() {
                         self.notify("No se encontró Claude Desktop", true);
                     }
+                    let missing = found.is_none();
                     self.install = found;
                     self.sync();
+                    if std::mem::take(&mut self.startup_pending) {
+                        if missing && !self.cfg.startup_accounts().is_empty() {
+                            self.show(None);
+                        } else {
+                            self.launch_startup_accounts();
+                        }
+                    }
                 }
-                Cmd::Running(map) => {
-                    self.running = map;
-                    self.sync();
+                Cmd::Running(running) => self.set_running(running),
+                Cmd::Foreground(id) => {
+                    if self.busy.is_none()
+                        && self.running.is_open(&id)
+                        && self.cfg.active.as_deref() != Some(id.as_str())
+                    {
+                        self.cfg.active = Some(id);
+                        self.save();
+                    }
                 }
                 Cmd::Toast(text, error) => self.notify(&text, error),
-                Cmd::LaunchFinished(id) => {
-                    if self.busy.as_ref().is_some_and(|(b, _)| *b == id) {
+                Cmd::LaunchFinished { id, running, result } => {
+                    if self.busy.as_deref() == Some(id.as_str()) {
                         self.busy = None;
                     }
+                    self.set_running(running);
+                    match result {
+                        Ok(text) => self.notify(&text, false),
+                        Err(text) => {
+                            // Con la ventana oculta el fallo pasaría inadvertido.
+                            if !self.visible {
+                                self.show(None);
+                            }
+                            self.notify(&text, true);
+                        }
+                    }
+                    self.launch_next();
                 }
                 Cmd::ProtocolBackup(prev) => {
                     if self.cfg.settings.protocol_backup.as_deref() != Some(prev.as_str()) {
@@ -497,30 +608,47 @@ fn window_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     }
 }
 
-/// Hilo que vigila qué cuentas tienen Claude abierto y mantiene el
-/// enrutado de `claude://` (Claude lo reescribe al arrancar).
+/// Hilo que vigila qué cuentas tienen Claude abierto y cuál se está usando, y
+/// mantiene el enrutado de `claude://` (Claude lo vuelve a registrar al
+/// arrancar).
 fn spawn_monitor(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, ctx: egui::Context, self_exe: PathBuf) {
+    const TICK: Duration = Duration::from_millis(500);
+    /// La lista de procesos es más cara: se consulta cada tantos ticks.
+    const SCAN_EVERY: u32 = 3;
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || {
             let mut scanner = ProcessScanner::new();
-            let mut last: Option<HashMap<String, u32>> = None;
-            loop {
+            let mut owners: Vec<(u32, String)> = Vec::new();
+            for tick in (0..SCAN_EVERY).cycle() {
                 let snapshot = shared
                     .lock()
                     .ok()
-                    .map(|s| (s.cfg.clone(), s.install.clone()));
-                if let Some((cfg, install)) = snapshot {
-                    if let Some(install) = &install {
+                    .map(|s| (s.cfg.clone(), s.install.clone(), s.running.clone()));
+                if let Some((cfg, install, known)) = snapshot {
+                    if tick == 0
+                        && let Some(install) = &install
+                    {
                         let procs = scanner.scan(install, &cfg);
-                        let map = ProcessScanner::running_profiles(&procs);
-                        if last.as_ref() != Some(&map) {
-                            last = Some(map.clone());
-                            let _ = tx.send(Cmd::Running(map));
+                        let running = Running::from_processes(&procs);
+                        if known != running {
+                            let _ = tx.send(Cmd::Running(running));
                             ctx.request_repaint();
                         }
+                        owners = procs
+                            .into_iter()
+                            .filter_map(|p| p.profile_id.map(|id| (p.pid, id)))
+                            .collect();
                     }
-                    if cfg.settings.route_deep_links
+                    if let Some(pid) = winapi::foreground_pid()
+                        && let Some((_, id)) = owners.iter().find(|(p, _)| *p == pid)
+                        && cfg.active.as_deref() != Some(id.as_str())
+                    {
+                        let _ = tx.send(Cmd::Foreground(id.clone()));
+                        ctx.request_repaint();
+                    }
+                    if tick == 0
+                        && cfg.settings.route_deep_links
                         && !registry::is_routed(&self_exe)
                         && let Ok(Some(prev)) = registry::route_protocol(&self_exe)
                     {
@@ -528,7 +656,7 @@ fn spawn_monitor(shared: Arc<Mutex<Shared>>, tx: Sender<Cmd>, ctx: egui::Context
                         ctx.request_repaint();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(TICK);
             }
         })
         .ok();

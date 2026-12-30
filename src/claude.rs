@@ -6,6 +6,7 @@
 //! única. La cuenta "por defecto" se lanza sin el flag, así conserva la sesión
 //! que ya tenías iniciada.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -45,13 +46,82 @@ impl Install {
         }
     }
 
-    /// ¿Este ejecutable pertenece a la instalación de Claude Desktop?
+    /// ¿Este ejecutable es Claude Desktop? Además de la instalación detectada
+    /// se reconocen las ubicaciones conocidas: la carpeta de la versión de
+    /// Microsoft Store cambia con cada actualización y puede convivir con el
+    /// instalador clásico, así que mirar solo `root` dejaba instancias sin ver.
     pub fn owns_exe(&self, exe: &Path) -> bool {
-        let exe_key = path_key(exe);
-        let root_key = path_key(&self.root);
-        let file_ok = exe_key.rsplit('\\').next() == Some("claude.exe");
-        file_ok && exe_key.starts_with(&format!("{root_key}\\"))
+        let key = path_key(exe);
+        // `resources\\` puede traer otros binarios (p. ej. Claude Code).
+        if key.rsplit('\\').next() != Some("claude.exe") || key.contains("\\resources\\") {
+            return false;
+        }
+        self.is_under_root(exe)
+            || key.contains("\\appdata\\local\\anthropicclaude\\")
+            || is_store_exe(exe)
     }
+
+    pub fn is_under_root(&self, exe: &Path) -> bool {
+        path_key(exe).starts_with(&format!("{}\\", path_key(&self.root)))
+    }
+}
+
+/// ¿Está dentro de `…\\WindowsApps\\Claude_<versión>…`?
+pub fn is_store_exe(exe: &Path) -> bool {
+    path_key(exe).contains("\\windowsapps\\claude_")
+}
+
+/// ¿Es la carpeta de datos estándar de Claude? Chromium la repite de forma
+/// explícita en los procesos hijo, y la versión de Microsoft Store la tiene
+/// virtualizada dentro de `Packages`.
+pub fn is_standard_data_dir(dir: &Path) -> bool {
+    let key = path_key(dir);
+    dirs::data_dir().is_some_and(|d| path_key(&d.join("Claude")) == key)
+        || (key.contains("\\packages\\claude_") && key.ends_with("\\localcache\\roaming\\claude"))
+}
+
+/// Qué cuentas tienen Claude abierto ahora mismo.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Running {
+    /// Id de cuenta → PID de su proceso principal.
+    pub accounts: HashMap<String, u32>,
+    /// Instancias de Claude que no corresponden a ninguna cuenta.
+    pub unknown: usize,
+}
+
+impl Running {
+    pub fn is_open(&self, id: &str) -> bool {
+        self.accounts.contains_key(id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.unknown == 0
+    }
+
+    pub fn from_processes(procs: &[ClaudeProcess]) -> Self {
+        let mut out = Self::default();
+        for p in procs.iter().filter(|p| p.is_main) {
+            match &p.profile_id {
+                Some(id) => {
+                    out.accounts.entry(id.clone()).or_insert(p.pid);
+                }
+                None => out.unknown += 1,
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeProcess {
+    pub pid: u32,
+    pub is_main: bool,
+    /// Id de la cuenta a la que pertenece (si se reconoce).
+    pub profile_id: Option<String>,
+    /// `false` si Windows no deja leer su línea de comandos: no sabemos de
+    /// quién es, así que no se debe cerrar al cambiar de cuenta.
+    pub readable: bool,
+    pub exe: PathBuf,
 }
 
 /// Extrae el valor de `--user-data-dir` de una línea de comandos.
@@ -85,10 +155,14 @@ pub fn profile_for_data_dir<'a>(
         None => profiles.iter().find(|p| p.use_default_data),
         Some(dir) => {
             let key = path_key(dir);
-            profiles.iter().find(|p| {
-                p.desktop_data_dir()
-                    .is_some_and(|d| path_key(&d) == key)
-            })
+            profiles
+                .iter()
+                .find(|p| p.desktop_data_dir().is_some_and(|d| path_key(&d) == key))
+                .or_else(|| {
+                    is_standard_data_dir(dir)
+                        .then(|| profiles.iter().find(|p| p.use_default_data))
+                        .flatten()
+                })
         }
     }
 }
@@ -99,12 +173,48 @@ pub struct RawProcess {
     pub parent: Option<u32>,
     pub is_main: bool,
     pub profile_id: Option<String>,
+    pub readable: bool,
+    pub exe: PathBuf,
+}
+
+/// Interpreta un proceso de Claude a partir de su línea de comandos. Si viene
+/// vacía (recién creado o sin permisos) no se puede suponer que sea la cuenta
+/// estándar: se queda sin identificar.
+pub fn classify<S: AsRef<OsStr>>(
+    profiles: &[Profile],
+    pid: u32,
+    parent: Option<u32>,
+    exe: &Path,
+    args: &[S],
+) -> RawProcess {
+    let readable = !args.is_empty();
+    let dir = user_data_dir_arg(args);
+    RawProcess {
+        pid,
+        parent,
+        is_main: is_main_process(args),
+        profile_id: readable
+            .then(|| profile_for_data_dir(profiles, dir.as_deref()).map(|p| p.id.clone()))
+            .flatten(),
+        readable,
+        exe: exe.to_path_buf(),
+    }
+}
+
+/// Un proceso ilegible cuyo padre también es Claude es un hijo, no otra
+/// instancia.
+pub fn demote_unreadable_children(procs: &mut [RawProcess]) {
+    let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    for p in procs.iter_mut().filter(|p| !p.readable) {
+        if p.parent.is_some_and(|pp| pids.contains(&pp)) {
+            p.is_main = false;
+        }
+    }
 }
 
 /// Los procesos hijo de Electron (renderer, gpu...) no siempre repiten
 /// `--user-data-dir`: heredan la cuenta de su proceso principal ascendiente.
 pub fn inherit_profile_from_main(procs: &mut [RawProcess]) {
-    use std::collections::HashMap;
     let by_pid: HashMap<u32, (Option<u32>, bool, Option<String>)> = procs
         .iter()
         .map(|p| (p.pid, (p.parent, p.is_main, p.profile_id.clone())))
@@ -153,7 +263,6 @@ pub use win::*;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::collections::HashMap;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -310,14 +419,6 @@ if ($p) {
         Ok(())
     }
 
-    #[derive(Debug, Clone)]
-    pub struct ClaudeProcess {
-        pub pid: u32,
-        pub is_main: bool,
-        /// Id de la cuenta a la que pertenece (si se reconoce).
-        pub profile_id: Option<String>,
-    }
-
     /// Lista los procesos de Claude Desktop y los asocia a cuentas.
     pub struct ProcessScanner {
         sys: Option<System>,
@@ -345,35 +446,25 @@ if ($p) {
                 if !install.owns_exe(exe) {
                     continue;
                 }
-                let args = proc_.cmd();
-                let dir = user_data_dir_arg(args);
-                raw.push(RawProcess {
-                    pid: pid.as_u32(),
-                    parent: proc_.parent().map(|p| p.as_u32()),
-                    is_main: is_main_process(args),
-                    profile_id: profile_for_data_dir(&cfg.profiles, dir.as_deref())
-                        .map(|p| p.id.clone()),
-                });
+                raw.push(classify(
+                    &cfg.profiles,
+                    pid.as_u32(),
+                    proc_.parent().map(|p| p.as_u32()),
+                    exe,
+                    proc_.cmd(),
+                ));
             }
+            demote_unreadable_children(&mut raw);
             inherit_profile_from_main(&mut raw);
             raw.into_iter()
                 .map(|r| ClaudeProcess {
                     pid: r.pid,
                     is_main: r.is_main,
                     profile_id: r.profile_id,
+                    readable: r.readable,
+                    exe: r.exe,
                 })
                 .collect()
-        }
-
-        /// Ids de cuentas con al menos un proceso principal vivo.
-        pub fn running_profiles(procs: &[ClaudeProcess]) -> HashMap<String, u32> {
-            let mut map = HashMap::new();
-            for p in procs.iter().filter(|p| p.is_main) {
-                if let Some(id) = &p.profile_id {
-                    map.entry(id.clone()).or_insert(p.pid);
-                }
-            }
-            map
         }
 
         fn alive(&mut self, pids: &[u32]) -> bool {
@@ -437,44 +528,105 @@ if ($p) {
         }
     }
 
-    /// Cambia a una cuenta: opcionalmente cierra las demás y abre la elegida.
+    /// Tiempo máximo para que aparezca la ventana de Claude tras lanzarlo.
+    const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// La ruta de Claude puede haber cambiado por una actualización desde que
+    /// se detectó: la recalcula si hace falta (en MSIX es lento, así que solo
+    /// si hay indicios de que ha cambiado).
+    fn refresh_install(install: &Install, procs: &[ClaudeProcess]) -> Install {
+        let fresh = match &install.kind {
+            InstallKind::Classic => detect_classic(),
+            InstallKind::Msix { .. } => {
+                let moved = procs
+                    .iter()
+                    .any(|p| is_store_exe(&p.exe) && !install.is_under_root(&p.exe));
+                if moved || !install.exe.is_file() { detect_msix() } else { None }
+            }
+            InstallKind::Custom => None,
+        };
+        fresh.unwrap_or_else(|| install.clone())
+    }
+
+    /// Abre una cuenta (o trae su ventana al frente si ya estaba abierta) y
+    /// comprueba que de verdad aparece. Con `keep = Some(ids)` se cierran
+    /// antes las instancias de las demás cuentas.
     pub fn switch_to(
         install: &Install,
         cfg: &Config,
         profile: &Profile,
-        close_others: bool,
+        keep: Option<&[String]>,
     ) -> Result<String> {
         let mut scanner = ProcessScanner::new();
         let mut closed = 0;
-        if close_others {
-            let target = profile.id.clone();
+        if let Some(keep) = keep {
             closed = scanner.close_where(install, cfg, |p| {
-                p.profile_id.as_deref() != Some(target.as_str())
+                p.readable
+                    && !p
+                        .profile_id
+                        .as_ref()
+                        .is_some_and(|id| *id == profile.id || keep.contains(id))
             });
         }
-        launch(install, profile, None)?;
+
+        let procs = scanner.scan(install, cfg);
+        let was_open = Running::from_processes(&procs).is_open(&profile.id);
+        launch(&refresh_install(install, &procs), profile, None)?;
+
+        let deadline = Instant::now() + LAUNCH_TIMEOUT;
+        let mut open;
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            let procs = scanner.scan(install, cfg);
+            open = Running::from_processes(&procs).is_open(&profile.id);
+            let pids: Vec<u32> = procs
+                .iter()
+                .filter(|p| p.is_main && p.profile_id.as_deref() == Some(profile.id.as_str()))
+                .map(|p| p.pid)
+                .collect();
+            if let Some(hwnd) = crate::winapi::visible_window(&pids) {
+                if was_open {
+                    crate::winapi::bring_to_front(hwnd);
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                if !open {
+                    bail!("{} no ha llegado a abrirse", profile.name);
+                }
+                if was_open {
+                    bail!("{} está abierta pero no muestra su ventana: ciérrala y ábrela otra vez", profile.name);
+                }
+                break;
+            }
+        }
         Ok(if closed > 0 {
             format!("Cambiado a {}", profile.name)
+        } else if was_open {
+            format!("{} ya estaba abierta", profile.name)
         } else {
-            format!("Abriendo {}", profile.name)
+            format!("{} abierta", profile.name)
         })
     }
 
     pub fn close_all(install: &Install, cfg: &Config) -> usize {
         ProcessScanner::new().close_where(install, cfg, |_| true)
     }
+
+    pub fn close_profile(install: &Install, cfg: &Config, id: &str) -> usize {
+        ProcessScanner::new().close_where(install, cfg, |p| p.profile_id.as_deref() == Some(id))
+    }
 }
 
 /// Vista previa fuera de Windows: una instalación ficticia y sin procesos
-/// reales. `CS_PREVIEW_RUNNING=cuenta-1,cuenta-2` simula cuentas abiertas.
+/// reales. `CS_PREVIEW_RUNNING=cuenta-1,cuenta-2` simula cuentas abiertas
+/// (`?` es una instancia sin identificar).
 #[cfg(not(windows))]
 pub use preview::*;
 
 #[cfg(not(windows))]
 mod preview {
     use super::*;
-    use std::collections::HashMap;
-
     use anyhow::Result;
 
     use crate::config::Config;
@@ -493,13 +645,6 @@ mod preview {
         Ok(())
     }
 
-    #[derive(Debug, Clone)]
-    pub struct ClaudeProcess {
-        pub pid: u32,
-        pub is_main: bool,
-        pub profile_id: Option<String>,
-    }
-
     pub struct ProcessScanner;
 
     impl ProcessScanner {
@@ -515,24 +660,23 @@ mod preview {
                 .map(|(i, id)| ClaudeProcess {
                     pid: 1000 + i as u32,
                     is_main: true,
-                    profile_id: Some(id.to_string()),
+                    profile_id: (id != "?").then(|| id.to_string()),
+                    readable: true,
+                    exe: PathBuf::new(),
                 })
-                .collect()
-        }
-        pub fn running_profiles(procs: &[ClaudeProcess]) -> HashMap<String, u32> {
-            procs
-                .iter()
-                .filter(|p| p.is_main)
-                .filter_map(|p| p.profile_id.clone().map(|id| (id, p.pid)))
                 .collect()
         }
     }
 
-    pub fn switch_to(_i: &Install, _c: &Config, p: &Profile, _close: bool) -> Result<String> {
+    pub fn switch_to(_i: &Install, _c: &Config, p: &Profile, _keep: Option<&[String]>) -> Result<String> {
         Ok(format!("Abriendo {}", p.name))
     }
 
     pub fn close_all(_i: &Install, _c: &Config) -> usize {
+        0
+    }
+
+    pub fn close_profile(_i: &Install, _c: &Config, _id: &str) -> usize {
         0
     }
 }
@@ -576,6 +720,8 @@ mod tests {
             parent,
             is_main,
             profile_id: prof.map(String::from),
+            readable: true,
+            exe: PathBuf::new(),
         };
         let mut procs = vec![
             raw(10, Some(1), true, Some("cuenta-2")),
@@ -596,6 +742,46 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_process_is_not_the_standard_account() {
+        let cfg = Config::default();
+        let exe = Path::new("claude.exe");
+        let none: [&str; 0] = [];
+        let mut procs = vec![
+            classify(&cfg.profiles, 10, Some(1), exe, &["claude.exe"]),
+            classify(&cfg.profiles, 11, Some(10), exe, &none),
+            classify(&cfg.profiles, 20, Some(1), exe, &none),
+            classify(&cfg.profiles, 30, Some(1), exe, &["claude.exe", "--user-data-dir=C:\\otra"]),
+        ];
+        demote_unreadable_children(&mut procs);
+        inherit_profile_from_main(&mut procs);
+        let procs: Vec<ClaudeProcess> = procs
+            .into_iter()
+            .map(|r| ClaudeProcess {
+                pid: r.pid,
+                is_main: r.is_main,
+                profile_id: r.profile_id,
+                readable: r.readable,
+                exe: r.exe,
+            })
+            .collect();
+        let running = Running::from_processes(&procs);
+        assert_eq!(running.accounts.get("cuenta-1"), Some(&10));
+        assert_eq!(running.accounts.len(), 1);
+        assert_eq!(running.unknown, 2);
+    }
+
+    #[test]
+    fn explicit_standard_dir_is_the_standard_account() {
+        let cfg = Config::default();
+        let store = Path::new(
+            "C:\\Users\\x\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude",
+        );
+        for dir in [dirs::data_dir().unwrap().join("Claude"), store.to_path_buf()] {
+            assert_eq!(profile_for_data_dir(&cfg.profiles, Some(&dir)).unwrap().id, "cuenta-1");
+        }
+    }
+
+    #[test]
     fn versions_compare_numerically() {
         use std::cmp::Ordering::*;
         assert_eq!(version_cmp("0.10.2", "0.9.9"), Greater);
@@ -613,6 +799,13 @@ mod tests {
         };
         assert!(inst.owns_exe(Path::new(
             "c:\\users\\x\\appdata\\local\\anthropicclaude\\app-1.0.0\\Claude.exe"
+        )));
+        // Microsoft Store, en cualquier versión y aunque haya otra instalación.
+        assert!(inst.owns_exe(Path::new(
+            "C:\\Program Files\\WindowsApps\\Claude_1.9.0.0_x64__pzs8sxrjxfjjc\\app\\claude.exe"
+        )));
+        assert!(!inst.owns_exe(Path::new(
+            "C:\\Program Files\\WindowsApps\\Claude_1.9.0.0_x64__pzs8sxrjxfjjc\\app\\resources\\bin\\claude.exe"
         )));
         // Claude Code CLI no debe confundirse con Desktop.
         assert!(!inst.owns_exe(Path::new("C:\\Users\\x\\.local\\bin\\claude.exe")));

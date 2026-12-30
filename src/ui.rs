@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 
 use crate::app::{Cmd, SwitcherApp, View};
-use crate::config::{Profile, app_dir};
+use crate::config::{Profile, StartupMode, app_dir};
 use crate::icon_gen;
 
 // ------------------------------------------------------------------ Paleta
@@ -284,6 +284,7 @@ fn list_view(app: &mut SwitcherApp, ui: &mut Ui) {
 
     let mut open: Option<String> = None;
     let mut edit: Option<String> = None;
+    let mut close: Option<String> = None;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
@@ -296,12 +297,13 @@ fn list_view(app: &mut SwitcherApp, ui: &mut Ui) {
                 let state = CardState {
                     index: i,
                     active: active.as_deref() == Some(p.id.as_str()),
-                    running: app.running.contains_key(&p.id),
-                    busy: app.busy.as_ref().is_some_and(|(b, _)| *b == p.id),
+                    running: app.running.is_open(&p.id),
+                    busy: app.busy.as_ref().is_some_and(|b| *b == p.id),
                 };
                 match profile_card(ui, p, &state) {
                     CardAction::Open => open = Some(p.id.clone()),
                     CardAction::Edit => edit = Some(p.id.clone()),
+                    CardAction::Close => close = Some(p.id.clone()),
                     CardAction::None => {}
                 }
             }
@@ -314,6 +316,9 @@ fn list_view(app: &mut SwitcherApp, ui: &mut Ui) {
 
     if let Some(id) = open {
         app.launch(&id);
+    }
+    if let Some(id) = close {
+        app.close_account(&id);
     }
     if let Some(id) = edit {
         app.confirm_delete = false;
@@ -332,13 +337,18 @@ enum CardAction {
     None,
     Open,
     Edit,
+    Close,
 }
 
 fn profile_card(ui: &mut Ui, p: &Profile, s: &CardState) -> CardAction {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
     let edit_rect = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 28.0));
     let edit = ui.interact(edit_rect, ui.scope_id().with(("edit", &p.id)), Sense::click());
-    let hovered = resp.hovered() || edit.hovered();
+    let close_rect = edit_rect.translate(vec2(-28.0, 0.0));
+    let close = (s.running && !s.busy)
+        .then(|| ui.interact(close_rect, ui.scope_id().with(("close", &p.id)), Sense::click()));
+    let close_hovered = close.as_ref().is_some_and(|c| c.hovered());
+    let hovered = resp.hovered() || edit.hovered() || close_hovered;
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     let painter = ui.painter_at(rect.expand(1.0));
@@ -394,7 +404,7 @@ fn profile_card(ui: &mut Ui, p: &Profile, s: &CardState) -> CardAction {
     );
 
     // Estado a la derecha.
-    let right = edit_rect.left() - 6.0;
+    let right = if hovered && close.is_some() { close_rect.left() } else { edit_rect.left() } - 6.0;
     let cy = rect.center().y;
     if s.busy {
         let r = Rect::from_center_size(pos2(right - 8.0, cy), vec2(14.0, 14.0));
@@ -415,6 +425,14 @@ fn profile_card(ui: &mut Ui, p: &Profile, s: &CardState) -> CardAction {
         painter.text(k.center(), Align2::CENTER_CENTER, (s.index + 1).to_string(), regular(10.5), FAINT);
     }
 
+    // Cerrar solo esta cuenta.
+    if hovered && close.is_some() {
+        if close_hovered {
+            painter.rect_filled(close_rect, CornerRadius::same(7), BORDER);
+        }
+        paint_glyph(&painter, close_rect.center(), Glyph::Close, TEXT);
+    }
+
     // Botón "más".
     if edit.hovered() {
         painter.rect_filled(edit_rect, CornerRadius::same(7), BORDER);
@@ -428,6 +446,8 @@ fn profile_card(ui: &mut Ui, p: &Profile, s: &CardState) -> CardAction {
 
     if edit.on_hover_text("Editar cuenta").clicked() {
         CardAction::Edit
+    } else if close.is_some_and(|c| c.on_hover_text("Cerrar esta cuenta").clicked()) {
+        CardAction::Close
     } else if resp.clicked() {
         CardAction::Open
     } else {
@@ -447,7 +467,7 @@ fn edit_view(app: &mut SwitcherApp, ui: &mut Ui, id: &str) {
         app.confirm_delete = false;
         return;
     }
-    let running = app.running.contains_key(id);
+    let running = app.running.is_open(id);
     let mut changed = false;
 
     egui::ScrollArea::vertical()
@@ -563,6 +583,40 @@ fn path_row(app: &mut SwitcherApp, ui: &mut Ui, dir: std::path::PathBuf) {
 
 // ----------------------------------------------------------------- Ajustes
 
+/// Qué abrir al arrancar el PC.
+fn startup_section(app: &mut SwitcherApp, ui: &mut Ui) {
+    const MODES: [StartupMode; 3] = [StartupMode::Nothing, StartupMode::Ask, StartupMode::Open];
+    ui.add_space(8.0);
+    section_label(ui, "AL ARRANCAR EL PC");
+    let mut selected = MODES
+        .iter()
+        .position(|m| *m == app.cfg.settings.startup)
+        .unwrap_or(0);
+    if segmented(ui, "startup", &["Nada", "Preguntar", "Abrir cuentas"], &mut selected) {
+        app.cfg.settings.startup = MODES[selected];
+        app.save();
+    }
+    match app.cfg.settings.startup {
+        StartupMode::Nothing => help_text(ui, "El launcher espera oculto en la bandeja."),
+        StartupMode::Ask => help_text(ui, "Se muestra el launcher para que elijas la cuenta."),
+        StartupMode::Open => {
+            for i in 0..app.cfg.profiles.len() {
+                let p = &app.cfg.profiles[i];
+                let desc = if p.open_at_startup { "Se abre al arrancar" } else { "No se abre" };
+                if let Some(v) = setting_row(ui, &ellipsize(&p.name, 32), desc, p.open_at_startup) {
+                    app.cfg.profiles[i].open_at_startup = v;
+                    app.save();
+                }
+            }
+        }
+    }
+    help_text(
+        ui,
+        "Si Claude también se inicia solo con Windows, desactívalo en sus propios ajustes para que no abra la cuenta estándar por su cuenta.",
+    );
+    ui.add_space(8.0);
+}
+
 fn settings_view(app: &mut SwitcherApp, ui: &mut Ui) {
     if back_header(ui, "Ajustes") {
         app.view = View::List;
@@ -575,7 +629,7 @@ fn settings_view(app: &mut SwitcherApp, ui: &mut Ui) {
             if let Some(v) = setting_row(
                 ui,
                 "Una cuenta a la vez",
-                "Al cambiar de cuenta se cierra la otra instancia de Claude.",
+                "Al cambiar de cuenta se cierra la otra. Desactívalo para tener varias abiertas.",
                 app.cfg.settings.close_others_on_switch,
             ) {
                 app.cfg.settings.close_others_on_switch = v;
@@ -593,10 +647,13 @@ fn settings_view(app: &mut SwitcherApp, ui: &mut Ui) {
             if let Some(v) = setting_row(
                 ui,
                 "Iniciar con Windows",
-                "Arranca oculto en la bandeja al iniciar sesión.",
+                "El launcher arranca con el PC. Elige debajo qué abrir.",
                 app.autostart,
             ) {
                 app.set_autostart(v);
+            }
+            if app.autostart {
+                startup_section(app, ui);
             }
             if let Some(v) = setting_row(
                 ui,
@@ -667,9 +724,14 @@ fn footer_bar(app: &mut SwitcherApp, ui: &mut Ui) {
 
     let (text, color) = if let Some(t) = &app.toast {
         (t.text.clone(), if t.error { TEXT } else { MUTED })
+    } else if app.running.accounts.len() > 1 {
+        (format!("{} cuentas abiertas", app.running.accounts.len()), MUTED)
+    } else if app.running.unknown > 0 && app.running.accounts.is_empty() {
+        ("Claude abierto con otra carpeta de datos".to_string(), MUTED)
     } else if let Some(p) = app.cfg.active_profile() {
-        let state = if app.running.contains_key(&p.id) { "abierta" } else { "última usada" };
-        (format!("{} · {}", p.name, state), MUTED)
+        let state = if app.running.is_open(&p.id) { "abierta" } else { "última usada" };
+        let extra = if app.running.unknown > 0 { " · y otra sin identificar" } else { "" };
+        (format!("{} · {}{}", p.name, state, extra), MUTED)
     } else {
         ("Elige una cuenta".to_string(), MUTED)
     };
@@ -696,7 +758,7 @@ fn footer_bar(app: &mut SwitcherApp, ui: &mut Ui) {
             Stroke::new(1.0, if hovered { BORDER_STRONG } else { BORDER }),
             StrokeKind::Inside,
         );
-        painter.text(r.center(), Align2::CENTER_CENTER, "Cerrar Claude", regular(12.0), TEXT);
+        painter.text(r.center(), Align2::CENTER_CENTER, if app.running.accounts.len() + app.running.unknown > 1 { "Cerrar todo" } else { "Cerrar Claude" }, regular(12.0), TEXT);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             let _ = app.tx().send(Cmd::CloseClaude);
             ui.ctx().request_repaint();

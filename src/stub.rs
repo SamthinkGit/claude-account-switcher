@@ -7,6 +7,9 @@ pub mod winapi {
 
     pub fn listen_event(_name: &str, _f: impl Fn() + Send + 'static) {}
     pub fn focus_window(_hwnd: isize) {}
+    pub fn foreground_pid() -> Option<u32> {
+        None
+    }
 }
 
 pub mod registry {
@@ -24,21 +27,22 @@ pub mod registry {
         true
     }
     pub fn autostart_enabled() -> bool {
-        false
+        std::env::var_os("CS_PREVIEW_AUTOSTART").is_some()
     }
+    pub fn upgrade_autostart(_exe: &Path) {}
     pub fn set_autostart(_exe: &Path, _enabled: bool) -> Result<()> {
         Ok(())
     }
 }
 
 pub mod tray {
-    use std::collections::HashMap;
     use std::sync::mpsc::Sender;
 
     use anyhow::{Result, bail};
     use eframe::egui;
 
     use crate::app::Cmd;
+    use crate::claude::Running;
     use crate::config::Config;
 
     pub struct Tray;
@@ -48,6 +52,6 @@ pub mod tray {
             bail!("no disponible fuera de Windows")
         }
         pub fn invalidate(&mut self) {}
-        pub fn update(&mut self, _cfg: &Config, _running: &HashMap<String, u32>) {}
+        pub fn update(&mut self, _cfg: &Config, _running: &Running) {}
     }
 }

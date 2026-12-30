@@ -75,10 +75,25 @@ pub fn autostart_enabled() -> bool {
         .is_ok()
 }
 
+fn autostart_command(self_exe: &Path, flag: &str) -> String {
+    format!("\"{}\" {flag}", self_exe.display())
+}
+
+/// Las versiones anteriores se registraban con `--tray`, que no distingue el
+/// arranque del PC de abrir el launcher oculto a mano.
+pub fn upgrade_autostart(self_exe: &Path) {
+    let current = hkcu()
+        .open_subkey_with_flags(RUN_KEY, KEY_READ)
+        .and_then(|k| k.get_value::<String, _>(RUN_VALUE));
+    if current.is_ok_and(|c| c.eq_ignore_ascii_case(&autostart_command(self_exe, "--tray"))) {
+        let _ = set_autostart(self_exe, true);
+    }
+}
+
 pub fn set_autostart(self_exe: &Path, enabled: bool) -> Result<()> {
     let (key, _) = hkcu().create_subkey(RUN_KEY)?;
     if enabled {
-        key.set_value(RUN_VALUE, &format!("\"{}\" --tray", self_exe.display()))?;
+        key.set_value(RUN_VALUE, &autostart_command(self_exe, "--startup"))?;
     } else {
         let _ = key.delete_value(RUN_VALUE);
     }

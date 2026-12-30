@@ -4,16 +4,17 @@
 use std::ffi::c_void;
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MessageBoxW, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows_sys::core::{GUID, HRESULT, PCWSTR};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR};
 
 pub const SHOW_EVENT: &str = "Local\\ClaudeSwitcher.Show";
 pub const RELOAD_EVENT: &str = "Local\\ClaudeSwitcher.Reload";
@@ -97,6 +98,57 @@ pub fn focus_window(hwnd: isize) {
     unsafe {
         let h = hwnd as *mut c_void;
         ShowWindow(h, SW_RESTORE);
+        SetForegroundWindow(h);
+    }
+}
+
+/// PID del proceso cuya ventana está en primer plano.
+pub fn foreground_pid() -> Option<u32> {
+    let mut pid = 0u32;
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_null() {
+            return None;
+        }
+        GetWindowThreadProcessId(h, &mut pid);
+    }
+    (pid != 0).then_some(pid)
+}
+
+/// Primera ventana visible y con título de alguno de esos procesos.
+pub fn visible_window(pids: &[u32]) -> Option<isize> {
+    struct Search<'a> {
+        pids: &'a [u32],
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn check(h: HWND, param: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(param as *mut Search) };
+        let mut pid = 0u32;
+        let matches = unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+            search.pids.contains(&pid) && IsWindowVisible(h) != 0 && GetWindowTextLengthW(h) > 0
+        };
+        if matches {
+            search.found = Some(h as isize);
+        }
+        // 0 detiene la enumeración.
+        (!matches) as BOOL
+    }
+    if pids.is_empty() {
+        return None;
+    }
+    let mut search = Search { pids, found: None };
+    unsafe { EnumWindows(Some(check), &mut search as *mut Search as LPARAM) };
+    search.found
+}
+
+/// Trae al frente la ventana de otro programa sin desmaximizarla.
+pub fn bring_to_front(hwnd: isize) {
+    unsafe {
+        let h = hwnd as HWND;
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
         SetForegroundWindow(h);
     }
 }

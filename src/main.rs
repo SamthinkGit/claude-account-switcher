@@ -4,6 +4,7 @@
 //! Uso:
 //!   claude-switcher                 abre el launcher
 //!   claude-switcher --tray          arranca oculto en la bandeja
+//!   claude-switcher --startup       arranque con Windows: abre las cuentas elegidas en Ajustes
 //!   claude-switcher --launch <cuenta>   abre una cuenta (id, nombre o número)
 //!   claude-switcher --open-url <url>    reenvía un enlace claude:// a la cuenta activa
 
@@ -31,6 +32,8 @@ use stub::{registry, tray, winapi};
 #[derive(Debug, PartialEq)]
 enum Mode {
     Gui { hidden: bool },
+    /// Lanzado por Windows al iniciar sesión.
+    Startup,
     Launch(String),
     OpenUrl(String),
     Help,
@@ -42,6 +45,7 @@ fn parse_args(args: &[String]) -> Mode {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--tray" | "--hidden" | "--minimized" => hidden = true,
+            "--startup" => return Mode::Startup,
             "--launch" | "-l" => {
                 return match iter.next() {
                     Some(v) => Mode::Launch(v.clone()),
@@ -66,6 +70,7 @@ fn parse_args(args: &[String]) -> Mode {
 const HELP: &str = "Claude Switcher\n\n\
 claude-switcher                    Abre el launcher\n\
 claude-switcher --tray             Arranca oculto en la bandeja\n\
+claude-switcher --startup          Como al iniciar Windows: abre las cuentas elegidas\n\
 claude-switcher --launch <cuenta>  Abre una cuenta (id, nombre o número)\n\
 claude-switcher --open-url <url>   Reenvía un enlace claude:// a la cuenta activa";
 
@@ -91,7 +96,7 @@ fn main() {
     let _ = eframe::run_native(
         "Claude Switcher",
         options,
-        Box::new(|cc| Ok(Box::new(app::SwitcherApp::new(cc, false)))),
+        Box::new(|cc| Ok(Box::new(app::SwitcherApp::new(cc, false, false)))),
     );
 }
 
@@ -99,7 +104,11 @@ fn main() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
-        Mode::Gui { hidden } => run_gui(hidden),
+        Mode::Gui { hidden } => run_gui(hidden, false),
+        Mode::Startup => {
+            let ask = config::Config::load().settings.startup == config::StartupMode::Ask;
+            run_gui(!ask, true);
+        }
         Mode::Launch(key) => cli_launch(&key),
         Mode::OpenUrl(url) => open_url(&url),
         Mode::Help => winapi::message_box("Claude Switcher", HELP, false),
@@ -107,7 +116,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn run_gui(hidden: bool) {
+fn run_gui(hidden: bool, at_startup: bool) {
     use eframe::egui;
 
     let Some(_guard) = winapi::SingleInstance::acquire() else {
@@ -144,7 +153,7 @@ fn run_gui(hidden: bool) {
     if let Err(e) = eframe::run_native(
         "Claude Switcher",
         options,
-        Box::new(move |cc| Ok(Box::new(app::SwitcherApp::new(cc, hidden)))),
+        Box::new(move |cc| Ok(Box::new(app::SwitcherApp::new(cc, hidden, at_startup)))),
     ) {
         winapi::message_box("Claude Switcher", &format!("No se pudo iniciar la interfaz:\n{e}"), true);
     }
@@ -152,7 +161,7 @@ fn run_gui(hidden: bool) {
 
 #[cfg(windows)]
 fn cli_launch(key: &str) {
-    let mut cfg = config::Config::load();
+    let cfg = config::Config::load();
     let Some(profile) = cfg.find(key).cloned() else {
         winapi::message_box("Claude Switcher", &format!("No existe la cuenta «{key}»."), true);
         return;
@@ -161,8 +170,11 @@ fn cli_launch(key: &str) {
         winapi::message_box("Claude Switcher", "No se encontró Claude Desktop.", true);
         return;
     };
-    match claude::switch_to(&install, &cfg, &profile, cfg.settings.close_others_on_switch) {
+    let keep: Option<&[String]> = cfg.settings.close_others_on_switch.then_some(&[]);
+    match claude::switch_to(&install, &cfg, &profile, keep) {
         Ok(_) => {
+            // El launcher puede haber guardado cambios mientras se abría.
+            let mut cfg = config::Config::load();
             cfg.active = Some(profile.id.clone());
             let _ = cfg.save();
             winapi::signal_event(winapi::RELOAD_EVENT);
@@ -173,12 +185,16 @@ fn cli_launch(key: &str) {
 
 #[cfg(windows)]
 fn open_url(url: &str) {
-    let cfg = config::Config::load();
-    let Some(profile) = cfg.active_profile().cloned() else {
-        return;
-    };
+    let mut cfg = config::Config::load();
     let Some(install) = claude::detect(cfg.settings.claude_exe_override.as_deref()) else {
         winapi::message_box("Claude Switcher", "No se encontró Claude Desktop.", true);
+        return;
+    };
+    // Si la cuenta activa está cerrada pero hay otra abierta, el enlace es suyo.
+    let procs = claude::ProcessScanner::new().scan(&install, &cfg);
+    let running = claude::Running::from_processes(&procs);
+    cfg.reconcile_active(|id| running.is_open(id));
+    let Some(profile) = cfg.active_profile().cloned() else {
         return;
     };
     if let Err(e) = claude::launch(&install, &profile, Some(url)) {
@@ -198,6 +214,7 @@ mod tests {
     fn parses_modes() {
         assert_eq!(parse_args(&s(&[])), Mode::Gui { hidden: false });
         assert_eq!(parse_args(&s(&["--tray"])), Mode::Gui { hidden: true });
+        assert_eq!(parse_args(&s(&["--startup"])), Mode::Startup);
         assert_eq!(parse_args(&s(&["--launch", "2"])), Mode::Launch("2".into()));
         assert_eq!(parse_args(&s(&["--launch"])), Mode::Help);
         assert_eq!(

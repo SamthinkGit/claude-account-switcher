@@ -1,6 +1,5 @@
 //! Icono de bandeja con menú para cambiar de cuenta en un clic.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -10,6 +9,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app::Cmd;
+use crate::claude::Running;
 use crate::config::Config;
 use crate::icon_gen;
 
@@ -55,7 +55,8 @@ impl Tray {
                     "quit" => Some(Cmd::Quit),
                     other => other
                         .strip_prefix("p:")
-                        .map(|pid| Cmd::Launch(pid.to_string())),
+                        .map(|pid| Cmd::Launch(pid.to_string()))
+                        .or_else(|| other.strip_prefix("c:").map(|pid| Cmd::CloseAccount(pid.to_string()))),
                 };
                 if let Some(cmd) = cmd {
                     let _ = tx.send(cmd);
@@ -81,11 +82,11 @@ impl Tray {
     }
 
     /// Reconstruye el menú si cambió algo (cuentas, activa o abiertas).
-    pub fn update(&mut self, cfg: &Config, running: &HashMap<String, u32>) {
+    pub fn update(&mut self, cfg: &Config, running: &Running) {
         let active = cfg.active_profile().map(|p| p.id.clone());
-        let mut signature = format!("{active:?}|");
+        let mut signature = format!("{active:?}|{}|", running.unknown);
         for p in &cfg.profiles {
-            signature.push_str(&format!("{}:{}:{};", p.id, p.name, running.contains_key(&p.id)));
+            signature.push_str(&format!("{}:{}:{};", p.id, p.name, running.is_open(&p.id)));
         }
         if signature == self.signature {
             return;
@@ -103,7 +104,7 @@ impl Tray {
             } else {
                 p.name.replace('&', "&&")
             };
-            if running.contains_key(&p.id) {
+            if running.is_open(&p.id) {
                 label.push_str("   · abierta");
             }
             let checked = active.as_deref() == Some(p.id.as_str());
@@ -113,19 +114,30 @@ impl Tray {
 
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("show", "Abrir launcher", true, None));
-        let _ = menu.append(&MenuItem::with_id(
-            "close",
-            "Cerrar Claude",
-            !running.is_empty(),
-            None,
-        ));
+        // Con varias abiertas se puede cerrar solo una.
+        if running.accounts.len() + running.unknown > 1 {
+            for p in cfg.profiles.iter().filter(|p| running.is_open(&p.id)) {
+                let label = format!("Cerrar {}", p.name.replace('&', "&&"));
+                let _ = menu.append(&MenuItem::with_id(format!("c:{}", p.id), label, true, None));
+            }
+            let _ = menu.append(&MenuItem::with_id("close", "Cerrar todo", true, None));
+        } else {
+            let _ = menu.append(&MenuItem::with_id("close", "Cerrar Claude", !running.is_empty(), None));
+        }
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("quit", "Salir", true, None));
 
         self.icon.set_menu(Some(Box::new(menu)));
 
+        let open: Vec<&str> = cfg
+            .profiles
+            .iter()
+            .filter(|p| running.is_open(&p.id))
+            .map(|p| p.name.as_str())
+            .collect();
         let tooltip = match cfg.active_profile() {
-            Some(p) if running.contains_key(&p.id) => format!("Claude Switcher — {} (abierta)", p.name),
+            _ if open.len() > 1 => format!("Claude Switcher — {} (abiertas)", open.join(", ")),
+            Some(p) if running.is_open(&p.id) => format!("Claude Switcher — {} (abierta)", p.name),
             Some(p) => format!("Claude Switcher — {}", p.name),
             None => "Claude Switcher".to_string(),
         };

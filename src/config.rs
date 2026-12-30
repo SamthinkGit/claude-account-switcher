@@ -27,6 +27,9 @@ pub struct Profile {
     /// las sesiones de Claude Code que lanza Desktop no compartan `~/.claude`.
     #[serde(default)]
     pub isolate_claude_code: bool,
+    /// Abrir esta cuenta al arrancar el PC (con `StartupMode::Open`).
+    #[serde(default)]
+    pub open_at_startup: bool,
 }
 
 impl Profile {
@@ -61,9 +64,23 @@ impl Profile {
     }
 }
 
+/// Qué hacer cuando el launcher arranca con Windows.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupMode {
+    /// Quedarse en la bandeja.
+    #[default]
+    Nothing,
+    /// Mostrar el launcher para elegir cuenta.
+    Ask,
+    /// Abrir las cuentas marcadas con `open_at_startup`.
+    Open,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub startup: StartupMode,
     /// Al cambiar de cuenta, cerrar la(s) otra(s) instancia(s) de Claude.
     pub close_others_on_switch: bool,
     /// Ocultar el launcher después de abrir una cuenta.
@@ -81,6 +98,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            startup: StartupMode::Nothing,
             close_others_on_switch: true,
             hide_after_launch: true,
             route_deep_links: true,
@@ -93,7 +111,7 @@ impl Default for Settings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub profiles: Vec<Profile>,
-    /// Última cuenta abierta (la "activa").
+    /// La cuenta "activa": la última que se ha abierto o usado.
     #[serde(default)]
     pub active: Option<String>,
     #[serde(default)]
@@ -110,6 +128,7 @@ impl Default for Config {
                     use_default_data: true,
                     data_dir: None,
                     isolate_claude_code: false,
+                    open_at_startup: false,
                 },
                 Profile {
                     id: "cuenta-2".into(),
@@ -117,6 +136,7 @@ impl Default for Config {
                     use_default_data: false,
                     data_dir: None,
                     isolate_claude_code: false,
+                    open_at_startup: false,
                 },
             ],
             active: None,
@@ -201,6 +221,32 @@ impl Config {
             .or_else(|| self.profiles.first())
     }
 
+    pub fn startup_accounts(&self) -> Vec<String> {
+        if self.settings.startup != StartupMode::Open {
+            return Vec::new();
+        }
+        self.profiles
+            .iter()
+            .filter(|p| p.open_at_startup)
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    /// Ajusta la cuenta activa a lo que hay abierto de verdad: si la activa
+    /// está cerrada y hay otra abierta, manda la abierta. Devuelve si cambió.
+    pub fn reconcile_active(&mut self, is_open: impl Fn(&str) -> bool) -> bool {
+        if self.active_profile().is_some_and(|p| is_open(&p.id)) {
+            return false;
+        }
+        match self.profiles.iter().find(|p| is_open(&p.id)) {
+            Some(p) => {
+                self.active = Some(p.id.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn new_profile(&mut self) -> String {
         let mut n = self.profiles.len() + 1;
         let id = loop {
@@ -216,6 +262,7 @@ impl Config {
             use_default_data: false,
             data_dir: None,
             isolate_claude_code: false,
+            open_at_startup: false,
         });
         id
     }
@@ -290,6 +337,33 @@ mod tests {
         assert!(cfg.profile("cuenta-2").unwrap().use_default_data);
         assert!(cfg.profile("cuenta-2").unwrap().desktop_data_dir().is_none());
         assert!(cfg.profile("cuenta-1").unwrap().desktop_data_dir().is_some());
+    }
+
+    #[test]
+    fn active_follows_what_is_open() {
+        let mut cfg = Config { active: Some("cuenta-2".into()), ..Default::default() };
+        // Nada abierto: se conserva la última usada.
+        assert!(!cfg.reconcile_active(|_| false));
+        assert_eq!(cfg.active.as_deref(), Some("cuenta-2"));
+        // Las dos abiertas: también.
+        assert!(!cfg.reconcile_active(|_| true));
+        // Marcada la 2 pero solo está abierta la 1.
+        assert!(cfg.reconcile_active(|id| id == "cuenta-1"));
+        assert_eq!(cfg.active.as_deref(), Some("cuenta-1"));
+    }
+
+    #[test]
+    fn startup_accounts_need_open_mode() {
+        let mut cfg = Config::default();
+        cfg.profiles[1].open_at_startup = true;
+        assert!(cfg.startup_accounts().is_empty());
+        cfg.settings.startup = StartupMode::Open;
+        assert_eq!(cfg.startup_accounts(), ["cuenta-2"]);
+        // Las configuraciones antiguas no traen estos campos.
+        let old: Config =
+            serde_json::from_str(r#"{"profiles":[{"id":"a","name":"A"}],"settings":{"hide_after_launch":false}}"#).unwrap();
+        assert_eq!(old.settings.startup, StartupMode::Nothing);
+        assert!(!old.settings.hide_after_launch);
     }
 
     #[test]
